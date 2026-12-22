@@ -1,0 +1,166 @@
+#!/bin/sh
+# Manage the update-proof Cutefish Corners Overview patch.
+#
+# Instead of modifying /usr/bin/cutefish-compositor on disk (which breaks on
+# nightly updates and conflicts with CutePreview), this uses dpkg-divert on
+# /usr/bin/cutefish-wayland-session to preload a tiny runtime patch library
+# into cutefish-compositor ONLY. The library strips itself from LD_PRELOAD for
+# all child apps and matches the Overview instruction signature in memory.
+set -eu
+
+SESSION_SCRIPT="/usr/bin/cutefish-wayland-session"
+SESSION_ORIG="/usr/bin/cutefish-wayland-session.orig"
+LIB_DIR="/usr/local/lib/cutefish-corners"
+LIB_DST="$LIB_DIR/libcutefish-corners-overview.so"
+COMPOSITOR="/usr/bin/cutefish-compositor"
+MARKER="# cutefish-corners-overview-wrapper"
+
+# Source library path (passed as optional 2nd argument on enable)
+SRC_LIB="${2:-}"
+if [ -z "$SRC_LIB" ]; then
+    SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    for cand in \
+        "$SCRIPT_DIR/../lib/cutefish-corners/libcutefish-corners-overview.so" \
+        "$LIB_DST"; do
+        if [ -f "$cand" ]; then
+            SRC_LIB="$cand"
+            break
+        fi
+    done
+fi
+
+is_installed() {
+    [ -f "$SESSION_ORIG" ] && [ -f "$SESSION_SCRIPT" ] && \
+        grep -qF "$MARKER" "$SESSION_SCRIPT" 2>/dev/null && \
+        [ -f "$LIB_DST" ]
+}
+
+status_cmd() {
+    if ! is_installed; then
+        echo "disabled"
+        return 0
+    fi
+    runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    sfile="$runtime/cutefish-corners-patch.status"
+    if [ -r "$sfile" ]; then
+        st=$(head -n1 "$sfile" 2>/dev/null || true)
+        case "$st" in
+            patched)
+                echo "active"
+                return 0
+                ;;
+            error:*)
+                echo "$st"
+                return 0
+                ;;
+        esac
+    fi
+    echo "pending"
+}
+
+check_cmd() {
+    [ -f "$COMPOSITOR" ] || { echo "missing-compositor" >&2; return 1; }
+    SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    checker=""
+    for cand in \
+        "$SCRIPT_DIR/cutefish-corners-check" \
+        "/usr/local/lib/cutefish-corners/cutefish-corners-check"; do
+        if [ -x "$cand" ]; then
+            checker="$cand"
+            break
+        fi
+    done
+    if [ -n "$checker" ]; then
+        "$checker" "$COMPOSITOR"
+        return $?
+    fi
+    # Fallback Python scan if checker binary isn't installed
+    python3 - "$COMPOSITOR" <<'EOF'
+import re, sys
+data = open(sys.argv[1], "rb").read()
+pats = [
+    re.compile(
+        rb"\x4c\x89\xef\xe8.{4}\x83\xf8\x08\x74.\x49\x83\xc4\x08\x4d\x39\xe6\x74."
+        rb"\x4d\x8b\x2c\x24\x4c\x89\xef\x4c\x89\x6c\x24.\xe8.{4}\x83\xf8\x02\x75.",
+        re.DOTALL,
+    ),
+    re.compile(
+        rb"\xe8.{4}\x83\xf8\x08\x74.\x49\x83\xc4\x08\x4d\x39\xe6",
+        re.DOTALL,
+    ),
+]
+for p in pats:
+    m = list(p.finditer(data))
+    if len(m) == 1:
+        print(f"COMPATIBLE offset=0x{m[0].start():x}")
+        sys.exit(0)
+    if len(m) > 1:
+        print(f"INCOMPATIBLE matches={len(m)}")
+        sys.exit(1)
+print("INCOMPATIBLE matches=0")
+sys.exit(1)
+EOF
+}
+
+enable_cmd() {
+    [ "$(id -u)" -eq 0 ] || { echo "Must be run as root (use pkexec)." >&2; exit 1; }
+    [ -n "$SRC_LIB" ] && [ -f "$SRC_LIB" ] || { echo "Missing overview patch library." >&2; exit 1; }
+    check_cmd >/dev/null || { echo "Installed cutefish-compositor signature is not compatible." >&2; exit 1; }
+
+    install -d -m 0755 "$LIB_DIR"
+    install -m 0644 "$SRC_LIB" "$LIB_DST"
+
+    SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    if [ -x "$SCRIPT_DIR/cutefish-corners-check" ]; then
+        install -m 0755 "$SCRIPT_DIR/cutefish-corners-check" "$LIB_DIR/cutefish-corners-check"
+    fi
+
+    if ! dpkg-divert --list "$SESSION_SCRIPT" | grep -qF "$SESSION_ORIG"; then
+        if [ -f "$SESSION_SCRIPT" ] && grep -qF "$MARKER" "$SESSION_SCRIPT" 2>/dev/null; then
+            echo "Wrapper already exists without diversion; aborting." >&2
+            exit 1
+        fi
+        dpkg-divert --local --rename --divert "$SESSION_ORIG" --add "$SESSION_SCRIPT"
+    fi
+
+    tmp=$(mktemp /usr/bin/.cutefish-wayland-session.XXXXXX)
+    cat > "$tmp" <<'EOF'
+#!/bin/sh
+# cutefish-corners-overview-wrapper
+# Survives Cutefish updates via dpkg-divert on cutefish-wayland-session.orig.
+SO="/usr/local/lib/cutefish-corners/libcutefish-corners-overview.so"
+if [ -r "$SO" ]; then
+    export LD_PRELOAD="$SO${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+exec /usr/bin/cutefish-wayland-session.orig "$@"
+EOF
+    chmod 0755 "$tmp"
+    mv -f "$tmp" "$SESSION_SCRIPT"
+    echo "enabled"
+}
+
+disable_cmd() {
+    [ "$(id -u)" -eq 0 ] || { echo "Must be run as root (use pkexec)." >&2; exit 1; }
+
+    if dpkg-divert --list "$SESSION_SCRIPT" | grep -qF "$SESSION_ORIG"; then
+        rm -f "$SESSION_SCRIPT"
+        dpkg-divert --local --rename --remove "$SESSION_SCRIPT"
+    elif [ -f "$SESSION_SCRIPT" ] && grep -qF "$MARKER" "$SESSION_SCRIPT" 2>/dev/null; then
+        echo "Unexpected wrapper without dpkg-divert; refusing to delete." >&2
+        exit 1
+    fi
+
+    rm -rf "$LIB_DIR"
+    echo "disabled"
+}
+
+case "${1:-status}" in
+    status)  status_cmd ;;
+    check)   check_cmd ;;
+    enable)  enable_cmd ;;
+    disable) disable_cmd ;;
+    *)
+        echo "Usage: $0 {status|check|enable [lib.so]|disable}" >&2
+        exit 2
+        ;;
+esac

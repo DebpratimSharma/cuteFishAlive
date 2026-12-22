@@ -79,9 +79,26 @@ RELOAD
 QUIT
 ```
 
-## Known Limitations
+## Super+Tab Overview Patch (Optional & Update-Proof)
 
-- **Super+Tab (Overview):** `cutefish-compositor`'s `OverviewController::advance()` unconditionally fades all `AboveDock` and `AlwaysOnTop` windows to `opacity = 0` while Overview is open. Unprivileged Wayland clients cannot place surfaces in higher shell layers (`Notification`, `Osd`, `Picker`, `Capture`), so corners fade out during Overview unless the compositor itself draws or exempts them.
+By default, `cutefish-compositor`'s `OverviewController::advance()` unconditionally fades all `AlwaysOnTop` and `AboveDock` windows to `opacity = 0` while `Super+Tab` (Overview) is open.
+
+The **Super+Tab Overview Patch** toggle in **Display Corners** fixes this cleanly without ever touching `/usr/bin/cutefish-compositor` on disk:
+
+- Uses `dpkg-divert` on `/usr/bin/cutefish-wayland-session` (original kept at `/usr/bin/cutefish-wayland-session.orig`), so **Cutefish nightly updates never overwrite the wrapper** and **tools that checksum/replace `/usr/bin/cutefish-compositor` (like CutePreview) remain 100% untouched**.
+- Preloads a `15 KB` runtime library (`libcutefish-corners-overview.so`) into `cutefish-compositor` **only** — it immediately strips itself from `LD_PRELOAD` for every other process (including all apps launched in the session).
+- At compositor startup, scans its executable mapping in memory (`< 1 ms`) for the unique `OverviewController::advance()` check and flips the single immediate byte `cmp $0x8, %eax` (`AboveDock`) → `cmp $0x7f, %eax`.
+- If a future Cutefish update ever changes that signature (0 or >1 matches), it leaves the compositor unmodified so login cannot break.
+- Toggle **off** in the app (or run `pkexec cutefish-corners-patch disable`) to cleanly remove the diversion and library. Sign out and back in for enable/disable to take effect.
+
+CLI helper:
+
+```bash
+cutefish-corners-patch status              # disabled | pending | active | error:*
+cutefish-corners-patch check               # verify live compositor compatibility
+pkexec cutefish-corners-patch enable       # install diversion + runtime patch
+pkexec cutefish-corners-patch disable      # undo cleanly
+```
 
 ## License
 

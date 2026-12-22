@@ -40,7 +40,115 @@ using namespace cutefish::ui;
 namespace {
 
 constexpr const char* kDaemonName = "cutefish-cornersd";
+constexpr const char* kPatchHelperName = "cutefish-corners-patch";
+constexpr const char* kPatchLibName = "libcutefish-corners-overview.so";
 constexpr const char* kAutostartFilename = "cutefish-cornersd.desktop";
+
+std::string findSiblingFile(const std::string& relFromBin, const char* fallback)
+{
+    std::error_code ec;
+    fs::path self = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) {
+        fs::path cand = self.parent_path() / relFromBin;
+        if (fs::exists(cand, ec))
+            return cand.string();
+    }
+    const char* home = getenv("HOME");
+    if (home && home[0]) {
+        fs::path local = fs::path(home) / ".local" / "bin" / relFromBin;
+        if (fs::exists(local, ec))
+            return local.string();
+    }
+    return fallback;
+}
+
+std::string findPatchHelper()
+{
+    return findSiblingFile(kPatchHelperName, kPatchHelperName);
+}
+
+std::string findPatchLib()
+{
+    std::error_code ec;
+    fs::path self = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) {
+        fs::path beside = self.parent_path() / kPatchLibName;
+        if (fs::exists(beside, ec))
+            return beside.string();
+        fs::path lib = self.parent_path().parent_path() / "lib" / "cutefish-corners" / kPatchLibName;
+        if (fs::exists(lib, ec))
+            return lib.string();
+    }
+    const char* home = getenv("HOME");
+    if (home && home[0]) {
+        fs::path local = fs::path(home) / ".local" / "lib" / "cutefish-corners" / kPatchLibName;
+        if (fs::exists(local, ec))
+            return local.string();
+    }
+    return {};
+}
+
+std::string runCommandOutput(const std::vector<std::string>& args, int* exitCode = nullptr)
+{
+    int fds[2];
+    if (pipe(fds) != 0) {
+        if (exitCode)
+            *exitCode = -1;
+        return {};
+    }
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fds[0]);
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[1]);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const auto& a : args)
+            argv.push_back(const_cast<char*>(a.c_str()));
+        argv.push_back(nullptr);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    close(fds[1]);
+    std::string out;
+    char buf[256];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof(buf))) > 0)
+        out.append(buf, static_cast<size_t>(n));
+    close(fds[0]);
+
+    int status = 0;
+    if (pid > 0)
+        waitpid(pid, &status, 0);
+    if (exitCode)
+        *exitCode = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' '))
+        out.pop_back();
+    return out;
+}
+
+std::string queryPatchStatus()
+{
+    int rc = 0;
+    std::string out = runCommandOutput({findPatchHelper(), "status"}, &rc);
+    if (rc != 0 || out.empty())
+        return "disabled";
+    return out;
+}
+
+std::string patchStatusSubtitle(const std::string& status)
+{
+    if (status == "active")
+        return "Active — survives Cutefish updates";
+    if (status == "pending")
+        return "Enabled — sign out and back in to apply";
+    if (status.rfind("error:", 0) == 0)
+        return "Signature mismatch — compositor left unchanged";
+    return "Show corners on Super+Tab (update-proof)";
+}
 
 std::string findDaemonBinary()
 {
@@ -314,7 +422,7 @@ protected:
 };
 
 View* makeSettingRow(Column* card, const std::string& title, const std::string& subtitle,
-                     std::unique_ptr<View> control)
+                     std::unique_ptr<View> control, Label** outSubtitle = nullptr)
 {
     auto* row = card->addChild<Row>();
     LayoutHints rowHints;
@@ -343,6 +451,8 @@ View* makeSettingRow(Column* card, const std::string& title, const std::string& 
         LayoutHints subHints;
         subHints.fillWidth = true;
         subLbl->setLayoutHints(subHints);
+        if (outSubtitle)
+            *outSubtitle = subLbl;
     }
 
     LayoutHints ctrlHints;
@@ -381,9 +491,9 @@ int main(int argc, char** argv)
     Window window;
     window.setTitle("Display Corners");
     window.setUserResizable(false);
-    window.setMinimumSize({420, 446});
-    window.setMaximumSize({420, 446});
-    window.resize({420, 446});
+    window.setMinimumSize({420, 502});
+    window.setMaximumSize({420, 502});
+    window.resize({420, 502});
     window.setFitsContentHeight(true);
 
     auto root = std::make_unique<Column>();
@@ -531,6 +641,18 @@ int main(int argc, char** argv)
     auto* sep3 = card->addChild<SeparatorView>();
     sep3->setLayoutHints(sepHints);
 
+    const std::string initialPatchStatus = queryPatchStatus();
+    const bool initialPatchEnabled = (initialPatchStatus != "disabled");
+    Label* patchSubtitle = nullptr;
+    auto patchSwitchPtr = std::make_unique<Switch>();
+    patchSwitchPtr->setChecked(initialPatchEnabled);
+    auto* patchSwitch = static_cast<Switch*>(
+        makeSettingRow(card, "Super+Tab Overview Patch", patchStatusSubtitle(initialPatchStatus),
+                       std::move(patchSwitchPtr), &patchSubtitle));
+
+    auto* sep4 = card->addChild<SeparatorView>();
+    sep4->setLayoutHints(sepHints);
+
     auto autostartSwitchPtr = std::make_unique<Switch>();
     autostartSwitchPtr->setChecked(isAutostartEnabled());
     auto* autostartSwitch = static_cast<Switch*>(
@@ -566,6 +688,33 @@ int main(int argc, char** argv)
     squircleSwitch->onToggled = [&](bool checked) {
         cfg.continuous = checked;
         applyLive(true);
+    };
+
+    patchSwitch->onToggled = [&](bool checked) {
+        std::string helper = findPatchHelper();
+        std::vector<std::string> cmd = {"pkexec", helper, checked ? "enable" : "disable"};
+        if (checked) {
+            std::string lib = findPatchLib();
+            if (!lib.empty())
+                cmd.push_back(lib);
+        }
+        int rc = 0;
+        std::string out = runCommandOutput(cmd, &rc);
+        std::string st = queryPatchStatus();
+        bool actualEnabled = (st != "disabled");
+        patchSwitch->setChecked(actualEnabled);
+        if (patchSubtitle) {
+            if (rc != 0 && !out.empty() && out.find("dismissed") == std::string::npos &&
+                out.find("Cancelled") == std::string::npos) {
+                patchSubtitle->setText("Patch failed: " + out.substr(0, 48));
+            } else if (actualEnabled && st == "pending") {
+                patchSubtitle->setText("Enabled — sign out and back in to apply");
+            } else if (!actualEnabled && initialPatchStatus == "active") {
+                patchSubtitle->setText("Removed — sign out and back in to finish");
+            } else {
+                patchSubtitle->setText(patchStatusSubtitle(st));
+            }
+        }
     };
 
     autostartSwitch->onToggled = [&](bool checked) {

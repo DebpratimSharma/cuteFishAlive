@@ -32,6 +32,8 @@ PROTO_OBJS    := $(addprefix $(GEN_DIR)/,$(addsuffix -protocol.o,$(PROTO_NAMES))
 
 DAEMON_BIN := $(BUILD_DIR)/cutefish-cornersd
 APP_BIN    := $(BUILD_DIR)/cutefish-corners
+PATCH_SO   := $(BUILD_DIR)/libcutefish-corners-overview.so
+CHECK_BIN  := $(BUILD_DIR)/cutefish-corners-check
 
 DAEMON_OBJS := \
 	$(BUILD_DIR)/config.o \
@@ -46,7 +48,7 @@ APP_LDFLAGS  := -lcutefish-toolkit -lcutefish-toolkit-base -lm
 
 .PHONY: all clean install uninstall
 
-all: $(DAEMON_BIN) $(APP_BIN)
+all: $(DAEMON_BIN) $(APP_BIN) $(PATCH_SO) $(CHECK_BIN)
 
 $(BUILD_DIR) $(GEN_DIR):
 	@mkdir -p $@
@@ -86,9 +88,20 @@ $(APP_BIN): src/app/main.cpp $(BUILD_DIR)/config.o src/daemon/config.h | $(BUILD
 	$(CXX) $(CXXFLAGS) $(APP_INCLUDES) -Isrc/daemon src/app/main.cpp $(BUILD_DIR)/config.o -o $@ $(APP_LDFLAGS)
 	strip --strip-unneeded $@
 
+$(PATCH_SO): src/patch/overview_patch.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -fPIC -shared $< -o $@
+	strip --strip-unneeded $@
+
+$(CHECK_BIN): src/patch/overview_patch.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -DCF_SCAN_TEST_ONLY $< -o $@
+	strip --strip-unneeded $@
+
 install: all
 	install -Dm755 $(DAEMON_BIN) $(PREFIX)/bin/cutefish-cornersd
 	install -Dm755 $(APP_BIN) $(PREFIX)/bin/cutefish-corners
+	install -Dm755 src/patch/cutefish-corners-patch $(PREFIX)/bin/cutefish-corners-patch
+	install -Dm755 $(CHECK_BIN) $(PREFIX)/lib/cutefish-corners/cutefish-corners-check
+	install -Dm644 $(PATCH_SO) $(PREFIX)/lib/cutefish-corners/libcutefish-corners-overview.so
 	install -Dm644 data/cutefish-corners.desktop $(PREFIX)/share/applications/cutefish-corners.desktop
 	mkdir -p $(HOME)/.config/autostart
 	sed 's|@EXEC@|$(PREFIX)/bin/cutefish-cornersd|g' data/cutefish-cornersd.desktop > $(HOME)/.config/autostart/cutefish-cornersd.desktop
@@ -96,6 +109,8 @@ install: all
 uninstall:
 	rm -f $(PREFIX)/bin/cutefish-cornersd
 	rm -f $(PREFIX)/bin/cutefish-corners
+	rm -f $(PREFIX)/bin/cutefish-corners-patch
+	rm -rf $(PREFIX)/lib/cutefish-corners
 	rm -f $(PREFIX)/share/applications/cutefish-corners.desktop
 	rm -f $(HOME)/.config/autostart/cutefish-cornersd.desktop
 
