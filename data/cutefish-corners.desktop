@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Display Corners
+GenericName=Rounded Display Corners
+Comment=Adjust Cutefish native squircle display corner radius
+Exec=cutefish-corners
+Icon=preferences-desktop-display
+Categories=Settings;DesktopSettings;
+Terminal=false
+StartupWMClass=cutefish-corners

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cutefish Corners Daemon
+Comment=Draws lightweight native squircle rounded display corners
+Exec=@EXEC@
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-Cutefish-Autostart-enabled=true
