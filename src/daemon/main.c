@@ -61,10 +61,16 @@ struct Output;
 typedef struct CornerWin {
     struct Output *output;
     CfCornerPos pos;
+    /* 1x1 logical pixel parent surface so compositor frameAt() never overlaps
+     * maximized windows' title bars or close/minimize/maximize buttons. */
     struct wl_surface *surface;
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *toplevel;
     struct zxdg_toplevel_decoration_v1 *decoration;
+    ShmBuf parent_buf;
+    /* Child subsurface holding the actual 64x64 squircle corner mask. */
+    struct wl_surface *mask_surface;
+    struct wl_subsurface *subsurface;
     struct wp_viewport *viewport;
     struct wp_fractional_scale_v1 *frac_scale;
     uint32_t scale120;
@@ -101,6 +107,7 @@ typedef struct App {
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
+    struct wl_subcompositor *subcompositor;
     struct wl_shm *shm;
     struct xdg_wm_base *wm_base;
     struct zxdg_decoration_manager_v1 *decoration_mgr;
@@ -232,10 +239,20 @@ static uint32_t corner_effective_scale120(const CornerWin *cw)
 
 static void corner_render(CornerWin *cw)
 {
-    if (!cw->configured || !cw->surface || !cw->output->app->shm)
+    if (!cw->configured || !cw->surface || !cw->mask_surface || !cw->output->app->shm)
         return;
 
     App *app = cw->output->app;
+
+    /* Ensure the 1x1 transparent parent buffer is attached so the toplevel stays mapped */
+    if (!cw->parent_buf.wl_buf) {
+        if (!shm_buf_ensure(app->shm, &cw->parent_buf, 1))
+            return;
+        *(uint32_t *)cw->parent_buf.data = 0u;
+        wl_surface_attach(cw->surface, cw->parent_buf.wl_buf, 0, 0);
+        wl_surface_damage_buffer(cw->surface, 0, 0, 1, 1);
+    }
+
     const uint32_t scale120 = corner_effective_scale120(cw);
     const double scale = (double)scale120 / 120.0;
     int px_size = (int)llround((double)CORNER_LOGICAL_SIZE * scale);
@@ -272,19 +289,20 @@ static void corner_render(CornerWin *cw)
 
     if (cw->viewport) {
         wp_viewport_set_destination(cw->viewport, CORNER_LOGICAL_SIZE, CORNER_LOGICAL_SIZE);
-        wl_surface_set_buffer_scale(cw->surface, 1);
+        wl_surface_set_buffer_scale(cw->mask_surface, 1);
     } else {
         int32_t int_scale = cw->output->wl_scale > 0 ? cw->output->wl_scale : 1;
         if (px_size != CORNER_LOGICAL_SIZE * int_scale)
             shm_buf_ensure(app->shm, b, CORNER_LOGICAL_SIZE * int_scale);
-        wl_surface_set_buffer_scale(cw->surface, int_scale);
+        wl_surface_set_buffer_scale(cw->mask_surface, int_scale);
     }
 
     b->busy = true;
     cw->needs_render = false;
 
-    wl_surface_attach(cw->surface, b->wl_buf, 0, 0);
-    wl_surface_damage_buffer(cw->surface, 0, 0, b->px_size, b->px_size);
+    wl_surface_attach(cw->mask_surface, b->wl_buf, 0, 0);
+    wl_surface_damage_buffer(cw->mask_surface, 0, 0, b->px_size, b->px_size);
+    wl_surface_commit(cw->mask_surface);
     wl_surface_commit(cw->surface);
 }
 
@@ -292,6 +310,7 @@ static void corner_destroy(CornerWin *cw)
 {
     for (int i = 0; i < NUM_BUFFERS; ++i)
         shm_buf_destroy(&cw->bufs[i]);
+    shm_buf_destroy(&cw->parent_buf);
 
     if (cw->frac_scale) {
         wp_fractional_scale_v1_destroy(cw->frac_scale);
@@ -300,6 +319,14 @@ static void corner_destroy(CornerWin *cw)
     if (cw->viewport) {
         wp_viewport_destroy(cw->viewport);
         cw->viewport = NULL;
+    }
+    if (cw->subsurface) {
+        wl_subsurface_destroy(cw->subsurface);
+        cw->subsurface = NULL;
+    }
+    if (cw->mask_surface) {
+        wl_surface_destroy(cw->mask_surface);
+        cw->mask_surface = NULL;
     }
     if (cw->decoration) {
         zxdg_toplevel_decoration_v1_destroy(cw->decoration);
@@ -533,10 +560,19 @@ static void apply_corner_anchor(struct cutefish_window_hints_v1 *hints,
     cutefish_window_hints_v1_set_placement_anchor(hints, surface, ax, ay, 1, 1, anchor, gravity);
 }
 
+static void set_empty_input_region(struct wl_compositor *compositor, struct wl_surface *surface)
+{
+    struct wl_region *empty = wl_compositor_create_region(compositor);
+    if (empty) {
+        wl_surface_set_input_region(surface, empty);
+        wl_region_destroy(empty);
+    }
+}
+
 static void output_ensure_corners(Output *out)
 {
     App *app = out->app;
-    if (!out->active || !app->compositor || !app->shm || !app->wm_base)
+    if (!out->active || !app->compositor || !app->subcompositor || !app->shm || !app->wm_base)
         return;
 
     if (!app->cfg.enabled) {
@@ -571,26 +607,45 @@ static void output_ensure_corners(Output *out)
         cw->output = out;
         cw->pos = (CfCornerPos)i;
 
+        /* 1x1 logical pixel parent surface pinned to the extreme output corner */
         cw->surface = wl_compositor_create_surface(app->compositor);
         if (!cw->surface)
             continue;
+        set_empty_input_region(app->compositor, cw->surface);
 
-        /* Empty input region: clicks and hot corners pass straight through */
-        struct wl_region *empty = wl_compositor_create_region(app->compositor);
-        if (empty) {
-            wl_surface_set_input_region(cw->surface, empty);
-            wl_region_destroy(empty);
+        /* Child subsurface carries the full 64x64 squircle corner mask */
+        cw->mask_surface = wl_compositor_create_surface(app->compositor);
+        if (!cw->mask_surface) {
+            corner_destroy(cw);
+            continue;
         }
+        set_empty_input_region(app->compositor, cw->mask_surface);
+
+        cw->subsurface = wl_subcompositor_get_subsurface(
+            app->subcompositor, cw->mask_surface, cw->surface);
+        if (!cw->subsurface) {
+            corner_destroy(cw);
+            continue;
+        }
+        wl_subsurface_set_desync(cw->subsurface);
+
+        int32_t sub_x = 0;
+        int32_t sub_y = 0;
+        if (cw->pos == CF_CORNER_TOP_RIGHT || cw->pos == CF_CORNER_BOTTOM_RIGHT)
+            sub_x = -(CORNER_LOGICAL_SIZE - 1);
+        if (cw->pos == CF_CORNER_BOTTOM_LEFT || cw->pos == CF_CORNER_BOTTOM_RIGHT)
+            sub_y = -(CORNER_LOGICAL_SIZE - 1);
+        wl_subsurface_set_position(cw->subsurface, sub_x, sub_y);
 
         if (app->viewporter) {
-            cw->viewport = wp_viewporter_get_viewport(app->viewporter, cw->surface);
+            cw->viewport = wp_viewporter_get_viewport(app->viewporter, cw->mask_surface);
             if (cw->viewport)
                 wp_viewport_set_destination(cw->viewport, CORNER_LOGICAL_SIZE, CORNER_LOGICAL_SIZE);
         }
 
         if (app->frac_scale_mgr) {
             cw->frac_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
-                app->frac_scale_mgr, cw->surface);
+                app->frac_scale_mgr, cw->mask_surface);
             if (cw->frac_scale)
                 wp_fractional_scale_v1_add_listener(cw->frac_scale, &frac_scale_listener, cw);
         }
@@ -610,8 +665,8 @@ static void output_ensure_corners(Output *out)
         xdg_toplevel_add_listener(cw->toplevel, &toplevel_listener, cw);
         xdg_toplevel_set_app_id(cw->toplevel, "cutefish-cornersd");
         xdg_toplevel_set_title(cw->toplevel, "Cutefish Corners Overlay");
-        xdg_toplevel_set_min_size(cw->toplevel, CORNER_LOGICAL_SIZE, CORNER_LOGICAL_SIZE);
-        xdg_toplevel_set_max_size(cw->toplevel, CORNER_LOGICAL_SIZE, CORNER_LOGICAL_SIZE);
+        xdg_toplevel_set_min_size(cw->toplevel, 1, 1);
+        xdg_toplevel_set_max_size(cw->toplevel, 1, 1);
 
         if (app->decoration_mgr) {
             cw->decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(
@@ -628,12 +683,11 @@ static void output_ensure_corners(Output *out)
             cutefish_window_hints_v1_set_shadow(app->window_hints, cw->surface, 0);
             cutefish_window_hints_v1_set_level(
                 app->window_hints, cw->surface, CUTEFISH_WINDOW_HINTS_V1_LEVEL_ABOVE_DOCK);
-            apply_body_shape(app->window_hints, cw->surface, CORNER_LOGICAL_SIZE);
+            apply_body_shape(app->window_hints, cw->surface, 1);
             apply_corner_anchor(app->window_hints, cw->surface, out, cw->pos);
         }
 
-        xdg_surface_set_window_geometry(
-            cw->xdg_surface, 0, 0, CORNER_LOGICAL_SIZE, CORNER_LOGICAL_SIZE);
+        xdg_surface_set_window_geometry(cw->xdg_surface, 0, 0, 1, 1);
         wl_surface_commit(cw->surface);
     }
 }
@@ -845,6 +899,9 @@ static void registry_global(void *data,
         uint32_t v = version < 4 ? version : 4;
         app->compositor = (struct wl_compositor *)wl_registry_bind(
             registry, name, &wl_compositor_interface, v);
+    } else if (strcmp(interface, wl_subcompositor_interface.name) == 0) {
+        app->subcompositor = (struct wl_subcompositor *)wl_registry_bind(
+            registry, name, &wl_subcompositor_interface, 1);
     } else if (strcmp(interface, wl_shm_interface.name) == 0) {
         app->shm = (struct wl_shm *)wl_registry_bind(registry, name, &wl_shm_interface, 1);
     } else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
@@ -1143,6 +1200,8 @@ static void app_cleanup(App *app)
         xdg_wm_base_destroy(app->wm_base);
     if (app->shm)
         wl_shm_destroy(app->shm);
+    if (app->subcompositor)
+        wl_subcompositor_destroy(app->subcompositor);
     if (app->compositor)
         wl_compositor_destroy(app->compositor);
     if (app->registry)
@@ -1209,7 +1268,7 @@ int main(int argc, char **argv)
     wl_display_roundtrip(app.display);
     wl_display_roundtrip(app.display);
 
-    if (!app.compositor || !app.shm || !app.wm_base) {
+    if (!app.compositor || !app.subcompositor || !app.shm || !app.wm_base) {
         fprintf(stderr, "cutefish-cornersd: compositor missing required Wayland globals\n");
         app_cleanup(&app);
         return 1;
