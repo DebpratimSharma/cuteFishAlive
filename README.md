@@ -7,7 +7,7 @@ It splits the runtime into two tiny native binaries so memory stays near the OS 
 1. **`cutefish-cornersd`** (`48 KB` stripped pure C daemon)
    - Runs automatically at login (`~/.config/autostart/cutefish-cornersd.desktop`).
    - Uses **only** `libwayland-client` and `libm` — zero Qt, GTK, Cairo, Skia, EGL, D-Bus, or background threads.
-   - Renders **four tiny corner-only surfaces** (`64 × 64` logical px each) pinned above panels and dock via `cutefish_window_hints_v1`, with empty input regions so all clicks and hot corners pass straight through.
+   - Creates **four `1 × 1` logical px parent surfaces** pinned to the extreme display corners (`cutefish_window_hints_v1`: `ABOVE_DOCK`, `skip_taskbar`, `set_shadow(0)`, `set_body_shape`, `set_placement_anchor`) with **child `64 × 64` `wl_subsurface`s** drawing the corner masks. Both parent and subsurface use empty input regions, and the `1 × 1` parent bounds ensure Cutefish's titlebar hit-testing (`frameAt`) never intercepts close/minimize/maximize buttons or window drags at any radius (`0–40 px`).
    - Implements Cutefish's **exact** cubic superellipse ("squircle") signed distance field and analytic `tangentCoverage()` anti-aliasing ported directly from `cutefish-compositor` (`rounded_clip.glsl` / `render/rounded_shape.h`):
      - Continuous corners: `extent = clamp(radius * 1.5, 0, halfSize)`, $|q_x|^3 + |q_y|^3 = 1$
      - Default radius: **`14 px`** (Cutefish's native `WindowVisualStyle::kRadius` / `Theme::windowRadius`)
@@ -78,6 +78,10 @@ SAVE
 RELOAD
 QUIT
 ```
+
+## Known Limitations
+
+- **Super+Tab (Overview):** `cutefish-compositor`'s `OverviewController::advance()` unconditionally fades all `AboveDock` and `AlwaysOnTop` windows to `opacity = 0` while Overview is open. Unprivileged Wayland clients cannot place surfaces in higher shell layers (`Notification`, `Osd`, `Picker`, `Capture`), so corners fade out during Overview unless the compositor itself draws or exempts them.
 
 ## License
 
